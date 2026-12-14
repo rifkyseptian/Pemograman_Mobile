@@ -3,6 +3,8 @@ import { View, ActivityIndicator, StyleSheet } from 'react-native';
 import { Stack, router, useSegments, useRootNavigationState } from 'expo-router';
 import { AuthProvider, useAuth } from '../context/AuthContext';
 import { ACCENT } from '../styles';
+import { AppSettingsProvider } from '../context/AppSettingsContext';
+import * as Notifications from 'expo-notifications';
 
 /**
  * AuthGate — Mengelola proteksi rute dan alur autentikasi (Task 01 & Task 03)
@@ -14,6 +16,19 @@ function AuthGate() {
   const { isAuthenticated, isLoading } = useAuth();
   const segments = useSegments();
   const rootNavigationState = useRootNavigationState();
+
+  useEffect(() => {
+    const openNotification = (response: Notifications.NotificationResponse) => {
+      const target = response.notification.request.content.data?.screen;
+      if (typeof target === 'string' && target.startsWith('/')) router.push(target as never);
+      else router.push('/');
+    };
+    const subscription = Notifications.addNotificationResponseReceivedListener(openNotification);
+    void Notifications.getLastNotificationResponseAsync().then((response) => {
+      if (response) openNotification(response);
+    });
+    return () => subscription.remove();
+  }, []);
 
   useEffect(() => {
     // 1. Tunggu sampai root navigation ter-mount sepenuhnya
@@ -87,7 +102,9 @@ function AuthGate() {
 export default function RootLayout() {
   return (
     <AuthProvider>
-      <AuthGate />
+      <AppSettingsProvider>
+        <AuthGate />
+      </AppSettingsProvider>
     </AuthProvider>
   );
 }
