@@ -41,6 +41,13 @@
           "photosPermission": "Izinkan Agenda Belajar memilih foto jadwal dari galeri.",
           "microphonePermission": false
         }
+      ],
+      [
+        "expo-notifications",
+        {
+          "defaultChannel": "reminders",
+          "color": "#2563eb"
+        }
       ]
     ]
   }
