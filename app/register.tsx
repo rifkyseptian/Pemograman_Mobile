@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Keyboard,
   View,
   Text,
   TextInput,
@@ -14,7 +15,7 @@ import { router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
-import { UserRole } from '../types';
+import type { UserRole } from '../types';
 import { ACCENT, ACCENT_LIGHT } from '../styles';
 
 /**
@@ -39,10 +40,19 @@ export default function RegisterScreen() {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   // Handler Pendaftaran (Register)
   const handleRegister = async () => {
+    if (submittingRef.current) return;
     setErrorMessage(null);
 
     // Validasi Skenario Empty Input
@@ -51,26 +61,35 @@ export default function RegisterScreen() {
       return;
     }
 
+    if (password.trim().length < 6) {
+      setErrorMessage('Kata sandi minimal harus terdiri dari 6 karakter.');
+      return;
+    }
+
     if (password !== confirmPassword) {
       setErrorMessage('Konfirmasi kata sandi tidak cocok.');
       return;
     }
 
-    if (password.length < 6) {
-      setErrorMessage('Kata sandi minimal harus terdiri dari 6 karakter.');
-      return;
-    }
-
+    submittingRef.current = true;
     setIsSubmitting(true);
+    Keyboard.dismiss();
     try {
-      const res = await register(name, identifier, password, selectedRole);
+      const res = await register(name.trim(), identifier.trim(), password, selectedRole);
+      if (!mountedRef.current) return;
       if (res.success) {
         // Alur: Register -> Home (Authenticated)
         router.replace('/');
+      } else if (res.error) {
+        setErrorMessage(res.error);
       }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Terjadi kesalahan saat pendaftaran.';
+      if (mountedRef.current) setErrorMessage(msg);
     } finally {
-      setIsSubmitting(false);
-    }
+      submittingRef.current = false;
+      if (mountedRef.current) setIsSubmitting(false);
+``    }
   };
 
   return (
@@ -98,6 +117,7 @@ export default function RegisterScreen() {
           {(['Pelajar', 'Mahasiswa'] as UserRole[]).map((r) => (
             <TouchableOpacity
               key={r}
+              disabled={isSubmitting}
               style={[rs.roleTab, selectedRole === r && rs.roleTabActive]}
               onPress={() => {
                 setSelectedRole(r);
@@ -138,6 +158,8 @@ export default function RegisterScreen() {
               placeholder="Contoh: Budi Santoso"
               placeholderTextColor="#9ca3af"
               value={name}
+              editable={!isSubmitting}
+              autoCorrect={false}
               onChangeText={(text) => {
                 setName(text);
                 if (errorMessage) setErrorMessage(null);
@@ -158,6 +180,9 @@ export default function RegisterScreen() {
               placeholder={selectedRole === 'Pelajar' ? 'siswa@sekolah.id' : 'mahasiswa@kampus.ac.id'}
               placeholderTextColor="#9ca3af"
               value={identifier}
+              editable={!isSubmitting}
+              autoCorrect={false}
+              keyboardType="email-address"
               onChangeText={(text) => {
                 setIdentifier(text);
                 if (errorMessage) setErrorMessage(null);
@@ -176,6 +201,8 @@ export default function RegisterScreen() {
               placeholder="Masukkan kata sandi"
               placeholderTextColor="#9ca3af"
               value={password}
+              editable={!isSubmitting}
+              autoCapitalize="none"
               onChangeText={(text) => {
                 setPassword(text);
                 if (errorMessage) setErrorMessage(null);
@@ -206,13 +233,27 @@ export default function RegisterScreen() {
               placeholder="Ulangi kata sandi"
               placeholderTextColor="#9ca3af"
               value={confirmPassword}
+              editable={!isSubmitting}
+              autoCapitalize="none"
               onChangeText={(text) => {
                 setConfirmPassword(text);
                 if (errorMessage) setErrorMessage(null);
               }}
-              secureTextEntry={!showPassword}
+              secureTextEntry={!showConfirmPassword}
               accessibilityLabel="Input Konfirmasi Password"
             />
+            <TouchableOpacity
+              onPress={() => setShowConfirmPassword(!showConfirmPassword)}
+              style={rs.eyeBtn}
+              accessibilityRole="button"
+              accessibilityLabel={showConfirmPassword ? 'Sembunyikan konfirmasi kata sandi' : 'Tampilkan konfirmasi kata sandi'}
+            >
+              <Ionicons
+                name={showConfirmPassword ? 'eye-off-outline' : 'eye-outline'}
+                size={18}
+                color="#6b7280"
+              />
+            </TouchableOpacity>
           </View>
 
           {/* Tombol Daftar */}
@@ -222,9 +263,13 @@ export default function RegisterScreen() {
             disabled={isSubmitting}
             accessibilityRole="button"
             accessibilityLabel="Tombol Daftar"
+            accessibilityState={{ disabled: isSubmitting, busy: isSubmitting }}
           >
             {isSubmitting ? (
-              <ActivityIndicator color="#ffffff" size="small" />
+              <View style={rs.loadingContent}>
+                <ActivityIndicator color="#ffffff" size="small" />
+                <Text style={rs.submitBtnText}>Mendaftarkan…</Text>
+              </View>
             ) : (
               <Text style={rs.submitBtnText}>Daftar</Text>
             )}
@@ -382,6 +427,11 @@ const rs = StyleSheet.create({
     color: '#ffffff',
     fontSize: 15,
     fontWeight: '700',
+  },
+  loadingContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   switchModeRow: {
     flexDirection: 'row',

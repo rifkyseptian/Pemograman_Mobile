@@ -35,6 +35,7 @@ export default function DetailScreen() {
     priority?: string;
     category?: string;
     day?: string;
+    role?: string;
   }>();
 
   // Status mengikuti ID item, sehingga otomatis kembali ke belum selesai untuk item lain.
@@ -43,6 +44,9 @@ export default function DetailScreen() {
 
   const isTask = params.type === 'task';
   const isSchedule = params.type === 'schedule';
+  // Parameter role menjaga label sesuai pilihan peran; SKS menjadi fallback
+  // untuk navigasi web yang kadang hanya mengirim parameter URL sebagai string.
+  const isMahasiswaSchedule = params.role === 'Mahasiswa' || Boolean(params.sks);
 
   /**
    * router.back() — kembali ke layar sebelumnya dalam navigation stack.
@@ -75,7 +79,7 @@ export default function DetailScreen() {
           <Text style={ds.backBtnText}>Kembali</Text>
         </TouchableOpacity>
         <Text style={ds.headerTitle}>
-          {isTask ? 'Detail Tugas' : 'Detail Jadwal'}
+          {isTask ? 'Detail Tugas' : isMahasiswaSchedule ? 'Detail Jadwal Kuliah' : 'Detail Jadwal Pelajaran'}
         </Text>
         <View style={{ width: 80 }} />
       </View>
@@ -91,7 +95,7 @@ export default function DetailScreen() {
               color={isTask ? '#d97706' : ACCENT}
             />
             <Text style={[ds.typeBadgeText, { color: isTask ? '#d97706' : ACCENT }]}>
-              {isTask ? 'Tugas' : `Jadwal ${params.day ?? ''}`}
+              {isTask ? 'Tugas' : `${isMahasiswaSchedule ? 'Kuliah' : 'Pelajaran'} ${params.day ?? ''}`}
             </Text>
           </View>
         </View>

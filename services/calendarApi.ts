@@ -14,10 +14,11 @@ interface PublicHolidayDto {
 export async function getPublicHolidays(
   year: number,
   countryCode = 'ID',
+  signal?: AbortSignal,
 ): Promise<CalendarEvent[]> {
   const response = await fetchWithTimeout(
     `${CALENDAR_API_BASE_URL}/PublicHolidays/${year}/${countryCode}`,
-    { headers: { Accept: 'application/json' } },
+    { headers: { Accept: 'application/json' }, signal },
   );
 
   const payload: unknown = await readApiResponse<unknown>(response);
