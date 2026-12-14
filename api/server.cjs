@@ -12,8 +12,10 @@ app.use(express.json());
 const PORT = Number(process.env.API_PORT || 3001);
 const HOST = process.env.API_HOST || '0.0.0.0';
 const DATA_FILE = path.join(__dirname, 'data', 'schedules.json');
+const TASKS_FILE = path.join(__dirname, 'data', 'tasks.json');
 const USERS_FILE = path.join(__dirname, 'data', 'users.json');
 const REVOKED_TOKENS_FILE = path.join(__dirname, 'data', 'revoked-tokens.json');
+const PUSH_TOKENS_FILE = path.join(__dirname, 'data', 'push-tokens.json');
 const DAYS = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
 const TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
 const JWT_SECRET = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? '' : 'local-development-only-change-before-deploy');
@@ -210,6 +212,27 @@ async function writeSchedules(schedules) {
   await writeFile(DATA_FILE, `${JSON.stringify(schedules, null, 2)}\n`, 'utf8');
 }
 
+async function readTasks() {
+  try { return JSON.parse(await readFile(TASKS_FILE, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; await writeFile(TASKS_FILE, '[]\n', 'utf8'); return []; }
+}
+async function writeTasks(tasks) { await writeFile(TASKS_FILE, `${JSON.stringify(tasks, null, 2)}\n`, 'utf8'); }
+
+async function readPushTokens() {
+  try {
+    const tokens = JSON.parse(await readFile(PUSH_TOKENS_FILE, 'utf8'));
+    return Array.isArray(tokens) ? tokens : [];
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    await writePushTokens([]);
+    return [];
+  }
+}
+
+async function writePushTokens(tokens) {
+  await writeFile(PUSH_TOKENS_FILE, `${JSON.stringify(tokens, null, 2)}\n`, 'utf8');
+}
+
 function validSchedule(value) {
   return value &&
     typeof value.subject === 'string' && value.subject.trim() &&
@@ -225,10 +248,62 @@ app.get('/api/health', (_request, response) => {
   response.json({ status: 'ok', service: 'calendar-schedule-api' });
 });
 
+app.get('/api/tasks', requireAuth, async (request, response, next) => {
+  try { response.json((await readTasks()).filter((task) => task.userId === request.authUserId)); }
+  catch (error) { next(error); }
+});
+
+app.post('/api/tasks', requireAuth, async (request, response, next) => {
+  try {
+    const { title, deadline, priority = 'Medium', category = 'Individu' } = request.body || {};
+    if (typeof title !== 'string' || !title.trim() || typeof deadline !== 'string' || !Number.isFinite(Date.parse(deadline))) {
+      return response.status(400).json({ message: 'Judul dan tenggat tugas harus diisi dengan benar.' });
+    }
+    const tasks = await readTasks();
+    const task = { id: randomUUID(), userId: request.authUserId, title: title.trim(), deadline, priority: String(priority), category: String(category), completed: false };
+    tasks.push(task); await writeTasks(tasks); response.status(201).json(task);
+  } catch (error) { next(error); }
+});
+
+app.put('/api/tasks/:id', requireAuth, async (request, response, next) => {
+  try {
+    const { title, deadline, priority = 'Medium', category = 'Individu' } = request.body || {};
+    if (typeof title !== 'string' || !title.trim() || typeof deadline !== 'string' || !Number.isFinite(Date.parse(deadline))) {
+      return response.status(400).json({ message: 'Judul dan tenggat tugas harus diisi dengan benar.' });
+    }
+    const tasks = await readTasks();
+    const index = tasks.findIndex((task) => task.id === request.params.id && task.userId === request.authUserId);
+    if (index < 0) return response.status(404).json({ message: 'Tugas tidak ditemukan.' });
+    tasks[index] = { ...tasks[index], title: title.trim(), deadline, priority: String(priority), category: String(category) };
+    await writeTasks(tasks); response.json(tasks[index]);
+  } catch (error) { next(error); }
+});
+
+app.patch('/api/tasks/:id', requireAuth, async (request, response, next) => {
+  try {
+    const tasks = await readTasks();
+    const task = tasks.find((item) => item.id === request.params.id && item.userId === request.authUserId);
+    if (!task) return response.status(404).json({ message: 'Tugas tidak ditemukan.' });
+    if (typeof request.body?.completed !== 'boolean') return response.status(400).json({ message: 'Status selesai tidak valid.' });
+    task.completed = request.body.completed; await writeTasks(tasks); response.json(task);
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/tasks/:id', requireAuth, async (request, response, next) => {
+  try {
+    const tasks = await readTasks();
+    const remaining = tasks.filter((item) => !(item.id === request.params.id && item.userId === request.authUserId));
+    if (remaining.length === tasks.length) return response.status(404).json({ message: 'Tugas tidak ditemukan.' });
+    await writeTasks(remaining); response.status(204).end();
+  } catch (error) { next(error); }
+});
+
 app.get('/api/schedules', requireAuth, async (request, response, next) => {
   try {
     let schedules = await readSchedules();
-    const { day } = request.query;
+    // Jadwal lama tanpa role dianggap jadwal Mahasiswa agar data lama tetap tampil.
+    const { day, role } = request.query;
+    if (role === 'Pelajar' || role === 'Mahasiswa') schedules = schedules.filter((item) => (item.role || 'Mahasiswa') === role);
     if (typeof day === 'string') schedules = schedules.filter((item) => item.day === day);
     schedules.sort((first, second) => DAYS.indexOf(first.day) - DAYS.indexOf(second.day) || first.timeStart.localeCompare(second.timeStart));
     response.json(schedules);
@@ -245,6 +320,7 @@ app.post('/api/schedules', requireAuth, async (request, response, next) => {
     const schedules = await readSchedules();
     const item = {
       id: randomUUID(),
+      role: request.body.role === 'Pelajar' ? 'Pelajar' : 'Mahasiswa',
       subject: request.body.subject.trim(),
       day: request.body.day,
       timeStart: request.body.timeStart,
@@ -271,6 +347,7 @@ app.put('/api/schedules/:id', requireAuth, async (request, response, next) => {
     if (index < 0) return response.status(404).json({ message: 'Jadwal tidak ditemukan.' });
     const updated = {
       ...schedules[index],
+      role: request.body.role === 'Pelajar' ? 'Pelajar' : 'Mahasiswa',
       subject: request.body.subject.trim(),
       day: request.body.day,
       timeStart: request.body.timeStart,
@@ -295,6 +372,81 @@ app.delete('/api/schedules/:id', requireAuth, async (request, response, next) =>
     await writeSchedules(remaining);
     response.status(204).end();
   } catch (error) {
+    next(error);
+  }
+});
+
+// Week 11 — daftar token perangkat diikat ke akun yang sudah terautentikasi.
+app.post('/api/notifications/devices', requireAuth, async (request, response, next) => {
+  try {
+    const { pushToken, platform } = request.body || {};
+    if (typeof pushToken !== 'string' || !/^(?:ExpoPushToken|ExponentPushToken|ExpoToken)\[[^\]]+\]$/.test(pushToken) || !['android', 'ios'].includes(platform)) {
+      return response.status(400).json({ message: 'Token Expo dan platform perangkat tidak valid.' });
+    }
+    const tokens = await readPushTokens();
+    const remaining = tokens.filter((item) => item.pushToken !== pushToken);
+    remaining.push({ userId: request.authUserId, pushToken, platform, updatedAt: new Date().toISOString() });
+    await writePushTokens(remaining);
+    response.status(200).json({ success: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete('/api/notifications/devices', requireAuth, async (request, response, next) => {
+  try {
+    const tokens = await readPushTokens();
+    await writePushTokens(tokens.filter((item) => item.userId !== request.authUserId));
+    response.status(204).end();
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/notifications/send', requireAuth, async (request, response, next) => {
+  try {
+    const { title, body, data } = request.body || {};
+    if (typeof title !== 'string' || !title.trim() || title.length > 100 || typeof body !== 'string' || !body.trim() || body.length > 500 || (data != null && (typeof data !== 'object' || Array.isArray(data)))) {
+      return response.status(400).json({ message: 'Judul dan isi notifikasi wajib diisi dengan format yang valid.' });
+    }
+
+    const tokens = await readPushTokens();
+    const ownDevices = tokens.filter((item) => item.userId === request.authUserId);
+    if (!ownDevices.length) return response.status(409).json({ message: 'Belum ada perangkat terdaftar. Aktifkan izin notifikasi terlebih dahulu.' });
+
+    const messages = ownDevices.map((device) => ({
+      to: device.pushToken,
+      sound: 'default',
+      title: title.trim(),
+      body: body.trim(),
+      data: data || {},
+      channelId: 'reminders',
+    }));
+    const providerResponse = await fetch('https://exp.host/--/api/v2/push/send', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Accept-encoding': 'gzip, deflate', 'Content-Type': 'application/json' },
+      body: JSON.stringify(messages),
+      signal: AbortSignal.timeout(15000),
+    });
+    const providerPayload = await providerResponse.json().catch(() => null);
+    if (!providerResponse.ok || !providerPayload || !Array.isArray(providerPayload.data)) {
+      return response.status(502).json({ message: 'Penyedia notifikasi tidak dapat memproses permintaan.' });
+    }
+
+    const errors = [];
+    const invalidTokens = new Set();
+    providerPayload.data.forEach((ticket, index) => {
+      if (ticket.status !== 'ok') {
+        errors.push(ticket.message || 'Notifikasi gagal dikirim ke salah satu perangkat.');
+        if (ticket.details?.error === 'DeviceNotRegistered') invalidTokens.add(ownDevices[index].pushToken);
+      }
+    });
+    if (invalidTokens.size) await writePushTokens(tokens.filter((item) => !invalidTokens.has(item.pushToken)));
+    response.json({ success: errors.length === 0, sent: providerPayload.data.filter((ticket) => ticket.status === 'ok').length, ...(errors.length ? { errors } : {}) });
+  } catch (error) {
+    if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+      return response.status(504).json({ message: 'Penyedia notifikasi terlalu lama merespons.' });
+    }
     next(error);
   }
 });

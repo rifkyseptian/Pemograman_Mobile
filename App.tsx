@@ -1,13 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, ScrollView, TextInput,
-  Modal, Switch, FlatList, ActivityIndicator, Platform
+  Modal, Switch, FlatList, ActivityIndicator, Platform, Alert
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import { router } from 'expo-router';
+import * as Notifications from 'expo-notifications';
 
 // Import Types (Menerapkan Type & Interface)
 import { 
@@ -20,8 +21,15 @@ import { useAuth } from './context/AuthContext';
 import { getPublicHolidays } from './services/calendarApi';
 import { createSchedule, getSchedules, removeSchedule, ScheduleInput, updateSchedule } from './services/scheduleApi';
 import { getApiErrorMessage } from './services/apiRequest';
+import { createTask, getTasks, removeTask, updateTask, updateTaskStatus } from './services/taskApi';
+import { CurrentWeather, getCurrentWeather } from './services/weatherApi';
 import { recognizeScheduleText } from './services/scheduleOcr';
 import { extractScheduleFields } from './services/scheduleParser';
+import { useAppSettings } from './context/AppSettingsContext';
+import { clearManagedReminders, requestNotificationPermission, syncLocalReminders } from './services/reminderNotifications';
+import { registerCurrentDeviceForPush } from './services/pushNotifications';
+import { sendPushToMyDevices, removePushDevices } from './services/notificationApi';
+import { secureStorage, SECURE_KEYS } from './services/secureStorage';
 
 const dateToKey = (date: Date): string => {
   const year = date.getFullYear();
@@ -41,8 +49,59 @@ const dateLabel = (key: string, withYear = false): string => keyToDate(key).toLo
   weekday: 'long', day: 'numeric', month: 'long', ...(withYear ? { year: 'numeric' } : {}),
 });
 
+const taskDateKey = (task: TaskItem) => dateToKey(new Date(task.deadline));
+
+const getPriorityColor = (priority: string): string => {
+  if (priority === 'High') return '#ef4444';
+  if (priority === 'Medium') return '#f59e0b';
+  return '#10b981';
+};
+
+type TaskRowProps = {
+  item: TaskItem;
+  role: 'Pelajar' | 'Mahasiswa';
+  onOpen: (item: TaskItem) => void;
+  onEdit: (item: TaskItem) => void;
+  onToggle: (id: string) => void;
+  onDelete: (id: string) => void;
+};
+
+const TaskRow = React.memo(function TaskRow({ item, role, onOpen, onEdit, onToggle, onDelete }: TaskRowProps) {
+  return (
+    <TouchableOpacity
+      style={[s.taskCard, item.completed && { opacity: 0.5 }]}
+      onPress={() => onOpen(item)}
+      accessibilityRole="button"
+      accessibilityLabel={`Detail tugas ${item.title}`}
+    >
+      <View style={{ flex: 1, marginRight: 8 }}>
+        <Text style={[s.cardTitle, item.completed && { textDecorationLine: 'line-through', color: '#9ca3af' }]}>{item.title}</Text>
+        <Text style={[s.cardSub, { marginTop: 4 }]}>Tenggat: {new Date(item.deadline).toLocaleDateString('id-ID')}</Text>
+        {role === 'Mahasiswa' && (
+          <View style={s.tagRow}>
+            <Text style={[s.tag, { backgroundColor: `${getPriorityColor(item.priority)}20`, color: getPriorityColor(item.priority) }]}>{item.priority}</Text>
+            <Text style={[s.tag, { marginLeft: 6 }]}>{item.category}</Text>
+          </View>
+        )}
+      </View>
+      <View style={{ alignItems: 'flex-end', gap: 12 }}>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel={`Ubah ${item.title}`} onPress={(event) => { event.stopPropagation?.(); onEdit(item); }}>
+          <Ionicons name="create-outline" size={20} color={ACCENT} />
+        </TouchableOpacity>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel={item.completed ? `Tandai ${item.title} belum selesai` : `Tandai ${item.title} selesai`} onPress={(event) => { event.stopPropagation?.(); onToggle(item.id); }}>
+          <Ionicons name={item.completed ? 'close-circle' : 'checkmark-circle'} size={22} color={item.completed ? '#6b7280' : '#16a34a'} />
+        </TouchableOpacity>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel={`Hapus ${item.title}`} onPress={(event) => { event.stopPropagation?.(); onDelete(item.id); }}>
+          <Ionicons name="trash-outline" size={20} color="#ef4444" />
+        </TouchableOpacity>
+      </View>
+    </TouchableOpacity>
+  );
+});
+
 export default function App() {
   const { currentUser, logout } = useAuth();
+  const { settings, updateSettings, settingsLoaded, appState, foregroundVersion } = useAppSettings();
   const [role, setRole] = useState<'Pelajar' | 'Mahasiswa'>('Pelajar');
   const [activeTab, setActiveTab] = useState<'today' | 'jadwal' | 'tugas' | 'pengingat'>('today');
   const [selectedDate, setSelectedDate] = useState(() => dateToKey(new Date()));
@@ -51,6 +110,14 @@ export default function App() {
     return new Date(today.getFullYear(), today.getMonth(), 1);
   });
   const [taskFilter, setTaskFilter] = useState<'all' | 'pending' | 'completed'>('all');
+  const [tasksLoading, setTasksLoading] = useState(true);
+  const [tasksError, setTasksError] = useState<string | null>(null);
+  const [taskReloadKey, setTaskReloadKey] = useState(0);
+  const [taskSaveLoading, setTaskSaveLoading] = useState(false);
+  const [deviceLocation, setDeviceLocation] = useState<{ coords: { latitude: number; longitude: number; accuracy: number | null } } | null>(null);
+  const [currentWeather, setCurrentWeather] = useState<CurrentWeather | null>(null);
+  const [locationWeatherLoading, setLocationWeatherLoading] = useState(false);
+  const [locationWeatherError, setLocationWeatherError] = useState<string | null>(null);
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
   const [schedulesLoading, setSchedulesLoading] = useState(true);
   const [schedulesError, setSchedulesError] = useState<string | null>(null);
@@ -66,26 +133,16 @@ export default function App() {
     Senin: '', Selasa: '', Rabu: '', Kamis: '', Jumat: '', Sabtu: '', Minggu: '',
   });
 
-  const [tasksByRole, setTasksByRole] = useState<Record<'Pelajar' | 'Mahasiswa', TaskItem[]>>(() => ({
-    Pelajar: [
-      { id: 'pelajar-t1', title: 'PR Matematika Latihan 3', deadline: new Date(Date.now() + 86400000).toISOString(), priority: 'High', category: 'Individu', completed: false },
-      { id: 'pelajar-t2', title: 'Makalah Sejarah Perjuangan Kemerdekaan', deadline: new Date(Date.now() + 172800000).toISOString(), priority: 'Medium', category: 'Kelompok', completed: false },
-    ],
-    Mahasiswa: [
-      { id: 'mahasiswa-t1', title: 'Implementasi Sensor Accelerometer', deadline: new Date(Date.now() + 86400000).toISOString(), priority: 'High', category: 'Individu', completed: false },
-      { id: 'mahasiswa-t2', title: 'Laporan Praktikum Pemrograman Mobile', deadline: new Date(Date.now() + 172800000).toISOString(), priority: 'Medium', category: 'Individu', completed: false },
-      { id: 'mahasiswa-t3', title: 'Review Materi Integrasi Sensor', deadline: new Date(Date.now() + 259200000).toISOString(), priority: 'Medium', category: 'Kelompok', completed: false },
-    ],
-  }));
+  const [tasksByRole, setTasksByRole] = useState<Record<'Pelajar' | 'Mahasiswa', TaskItem[]>>({ Pelajar: [], Mahasiswa: [] });
   const tasks = tasksByRole[role];
-  const setTasks = (update: React.SetStateAction<TaskItem[]>) => {
+  const setTasks = useCallback((update: React.SetStateAction<TaskItem[]>) => {
     setTasksByRole((current) => ({
       ...current,
       [role]: typeof update === 'function' ? update(current[role]) : update,
     }));
-  };
+  }, [role]);
 
-  const [settings, setSettings] = useState({ classReminder: true, nightReminder: true, nightReminderTime: '20:00' });
+  const [notificationActionLoading, setNotificationActionLoading] = useState(false);
 
   // Modals
   const [isRoleModalVisible, setRoleModalVisible] = useState(false);
@@ -116,45 +173,71 @@ export default function App() {
   const [taskCategory, setTaskCategory] = useState('Individu');
 
   const [toast, setToast] = useState({ visible: false, title: '', body: '' });
+  const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const weatherRequestRef = useRef<AbortController | null>(null);
+  const showAsyncAlert = useCallback((title: string, message: string) => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined') window.alert(`${title}\n\n${message}`);
+    else Alert.alert(title, message);
+  }, []);
 
   const selectedDay = weekdayOf(keyToDate(selectedDate));
   const visibleYear = visibleMonth.getFullYear();
-  const visibleMonthNumber = visibleMonth.getMonth() + 1;
-  const visibleMonthKey = `${visibleYear}-${String(visibleMonthNumber).padStart(2, '0')}`;
   const todayKey = dateToKey(new Date());
   const todayDay = weekdayOf(new Date());
-  const taskDateKey = (task: TaskItem) => dateToKey(new Date(task.deadline));
-  const urgentTaskCutoff = new Date();
-  urgentTaskCutoff.setDate(urgentTaskCutoff.getDate() + 3);
-  const urgentTaskCutoffKey = dateToKey(urgentTaskCutoff);
-  const isUrgentTask = (task: TaskItem) => !task.completed && (
+  const urgentTaskCutoffKey = useMemo(() => {
+    const cutoff = keyToDate(todayKey);
+    cutoff.setDate(cutoff.getDate() + 3);
+    return dateToKey(cutoff);
+  }, [todayKey]);
+  const isUrgentTask = useCallback((task: TaskItem) => !task.completed && (
     task.priority === 'High' || taskDateKey(task) <= urgentTaskCutoffKey
-  );
-  const selectedDateUrgentTasks = tasks
+  ), [urgentTaskCutoffKey]);
+  const selectedDateUrgentTasks = useMemo(() => tasks
     .filter((task) => taskDateKey(task) === selectedDate && isUrgentTask(task))
-    .sort((first, second) => first.deadline.localeCompare(second.deadline));
-  const selectedDateSchedules = schedules
+    .sort((first, second) => first.deadline.localeCompare(second.deadline)), [tasks, selectedDate, isUrgentTask]);
+  const selectedDateSchedules = useMemo(() => schedules
     .filter((item) => item.day === selectedDay)
-    .sort((first, second) => first.timeStart.localeCompare(second.timeStart));
-  const visibleMonthHolidays = calendarEvents.filter((event) => event.date.startsWith(`${visibleMonthKey}-`));
-  const monthStart = new Date(visibleYear, visibleMonth.getMonth(), 1);
-  const calendarStart = new Date(visibleYear, visibleMonth.getMonth(), 1 - ((monthStart.getDay() + 6) % 7));
-  const calendarDates = Array.from({ length: 42 }, (_, index) => {
-    const date = new Date(calendarStart);
-    date.setDate(calendarStart.getDate() + index);
-    return date;
-  });
-  const scheduleDays = new Set(schedules.map((item) => item.day));
-  const holidayDates = new Set(calendarEvents.map((event) => event.date));
-  const urgentTaskDates = new Set(tasks.filter(isUrgentTask).map(taskDateKey));
+    .sort((first, second) => first.timeStart.localeCompare(second.timeStart)), [schedules, selectedDay]);
+  const calendarDates = useMemo(() => {
+    const monthStart = new Date(visibleYear, visibleMonth.getMonth(), 1);
+    const start = new Date(visibleYear, visibleMonth.getMonth(), 1 - ((monthStart.getDay() + 6) % 7));
+    return Array.from({ length: 42 }, (_, index) => {
+      const date = new Date(start);
+      date.setDate(start.getDate() + index);
+      return date;
+    });
+  }, [visibleYear, visibleMonth]);
+  const scheduleDays = useMemo(() => new Set(schedules.map((item) => item.day)), [schedules]);
+  const holidayDates = useMemo(() => new Set(calendarEvents.map((event) => event.date)), [calendarEvents]);
+  const urgentTaskDates = useMemo(() => new Set(tasks.filter(isUrgentTask).map(taskDateKey)), [tasks, isUrgentTask]);
+  const todaySchedules = useMemo(() => schedules
+    .filter((item) => item.day === todayDay)
+    .sort((first, second) => first.timeStart.localeCompare(second.timeStart)), [schedules, todayDay]);
+  const urgentTasks = useMemo(() => tasks.filter(isUrgentTask)
+    .sort((first, second) => first.deadline.localeCompare(second.deadline))
+    .slice(0, 3), [tasks, isUrgentTask]);
+  const filteredTasks = useMemo(() => {
+    if (taskFilter === 'pending') return tasks.filter((task) => !task.completed);
+    if (taskFilter === 'completed') return tasks.filter((task) => task.completed);
+    return tasks;
+  }, [tasks, taskFilter]);
+  const taskListContentStyle = useMemo(() => ({ padding: 20, paddingBottom: 100 }), []);
+  const emptyTasksComponent = useMemo(() => (
+    <View style={s.emptyCard}>
+      <Ionicons name="document-text-outline" size={32} color="#9ca3af" />
+      <Text style={[s.emptyText, { marginTop: 8 }]}>Tidak ada tugas dalam kategori ini.</Text>
+    </View>
+  ), []);
 
   useEffect(() => {
     let isCurrent = true;
+    const controller = new AbortController();
     const loadSchedules = async () => {
       setSchedulesLoading(true);
       setSchedulesError(null);
+      setSchedules([]);
       try {
-        const items = await getSchedules();
+        const items = await getSchedules(role, controller.signal);
         if (isCurrent) setSchedules(items);
       } catch (error) {
         if (isCurrent) setSchedulesError(getApiErrorMessage(error, 'jadwal'));
@@ -163,17 +246,18 @@ export default function App() {
       }
     };
     void loadSchedules();
-    return () => { isCurrent = false; };
-  }, [scheduleReloadKey]);
+    return () => { isCurrent = false; controller.abort(); };
+  }, [scheduleReloadKey, role]);
 
   useEffect(() => {
     let isCurrent = true;
+    const controller = new AbortController();
 
     const loadCalendar = async () => {
       setCalendarLoading(true);
       setCalendarError(null);
       try {
-        const events = await getPublicHolidays(visibleYear);
+        const events = await getPublicHolidays(visibleYear, 'ID', controller.signal);
         if (isCurrent) setCalendarEvents(events);
       } catch (error) {
         if (isCurrent) {
@@ -186,8 +270,30 @@ export default function App() {
     };
 
     void loadCalendar();
-    return () => { isCurrent = false; };
+    return () => { isCurrent = false; controller.abort(); };
   }, [calendarReloadKey, visibleYear]);
+
+  useEffect(() => {
+    let isCurrent = true;
+    const controller = new AbortController();
+    const loadTasks = async () => {
+      setTasksLoading(true); setTasksError(null);
+      try {
+        const items = await getTasks(controller.signal);
+        if (isCurrent) setTasksByRole((previous) => ({ ...previous, [currentUser?.role ?? role]: items }));
+      } catch (error) {
+        if (isCurrent) setTasksError(getApiErrorMessage(error, 'tugas'));
+      } finally { if (isCurrent) setTasksLoading(false); }
+    };
+    if (currentUser) void loadTasks(); else setTasksLoading(false);
+    return () => { isCurrent = false; controller.abort(); };
+  }, [currentUser?.userId, currentUser?.role, taskReloadKey]);
+
+  useEffect(() => () => {
+    if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+    weatherRequestRef.current?.abort();
+    weatherRequestRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (currentUser?.role) {
@@ -195,17 +301,92 @@ export default function App() {
     }
   }, [currentUser]);
 
+  useEffect(() => {
+    if (!currentUser || foregroundVersion === 0) return;
+    setScheduleReloadKey((key) => key + 1);
+    setTaskReloadKey((key) => key + 1);
+    setCalendarReloadKey((key) => key + 1);
+  }, [currentUser?.userId, foregroundVersion]);
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    void syncLocalReminders(settings, schedules).catch((error) => {
+      console.warn('Gagal memperbarui pengingat lokal:', error);
+    });
+  }, [settings, schedules, settingsLoaded, foregroundVersion]);
+
+  useEffect(() => {
+    if (!currentUser || Platform.OS === 'web') return;
+    const subscription = Notifications.addPushTokenListener(() => {
+      void (async () => {
+        const permission = await Notifications.getPermissionsAsync();
+        const accessToken = await secureStorage.getSensitiveItem<string>(SECURE_KEYS.AUTH_TOKEN);
+        if (permission.granted && accessToken) await registerCurrentDeviceForPush(accessToken);
+      })().catch((error) => console.warn('Gagal memperbarui token push perangkat:', error));
+    });
+    return () => subscription.remove();
+  }, [currentUser?.userId]);
+
 
   // Task 03: Alur Logout aman
   const handleLogout = async () => {
+    try {
+      const accessToken = await secureStorage.getSensitiveItem<string>(SECURE_KEYS.AUTH_TOKEN);
+      if (accessToken) await removePushDevices(accessToken);
+    } catch (error) {
+      console.warn('Gagal menghapus pendaftaran push dari server saat keluar:', error);
+    }
+    try { await clearManagedReminders(); }
+    catch (error) { console.warn('Gagal membersihkan pengingat lokal saat keluar:', error); }
     await logout();
     router.replace('/login');
   };
 
   // Custom Function dengan Parameter (Sesuai Kriteria Modul)
-  const showToast = (title: string, body: string) => {
+  const showToast = useCallback((title: string, body: string) => {
+    if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
     setToast({ visible: true, title, body });
-    setTimeout(() => setToast({ visible: false, title: '', body: '' }), 3000);
+    toastTimeoutRef.current = setTimeout(() => {
+      setToast({ visible: false, title: '', body: '' });
+      toastTimeoutRef.current = null;
+    }, 3000);
+  }, []);
+
+  const handleNotificationSetup = async () => {
+    if (notificationActionLoading) return;
+    setNotificationActionLoading(true);
+    try {
+      const allowed = await requestNotificationPermission();
+      if (!allowed) {
+        showAsyncAlert('Izin notifikasi', Platform.OS === 'web'
+          ? 'Pengingat perangkat hanya tersedia pada aplikasi Android atau iOS.'
+          : 'Izin belum diberikan. Aktifkan notifikasi melalui pengaturan perangkat.');
+        return;
+      }
+      await Notifications.scheduleNotificationAsync({
+        content: { title: 'Notifikasi Agenda Belajar', body: 'Notifikasi perangkat berhasil diaktifkan.', data: { screen: '/' } },
+        trigger: { type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL, seconds: 2, channelId: 'reminders' },
+      });
+      await syncLocalReminders(settings, schedules);
+
+      const accessToken = await secureStorage.getSensitiveItem<string>(SECURE_KEYS.AUTH_TOKEN);
+      if (accessToken && currentUser) {
+        try {
+          await registerCurrentDeviceForPush(accessToken);
+          const result = await sendPushToMyDevices(accessToken, 'Agenda Belajar', 'Push notification berhasil dikirim ke perangkat Anda.');
+          showToast('Notifikasi aktif', `Pengingat tersimpan. Push diterima penyedia untuk ${result.sent} perangkat.`);
+        } catch (pushError) {
+          const message = pushError instanceof Error ? pushError.message : 'Push jarak jauh belum dapat diaktifkan.';
+          showToast('Pengingat lokal aktif', `Pengingat tersimpan pada perangkat. Push server: ${message}`);
+        }
+      } else {
+        showToast('Pengingat lokal aktif', 'Pengingat perangkat berhasil dijadwalkan. Masuk untuk mengaktifkan push dari server.');
+      }
+    } catch (error) {
+      showAsyncAlert('Notifikasi gagal diaktifkan', error instanceof Error ? error.message : 'Periksa pengaturan notifikasi perangkat.');
+    } finally {
+      setNotificationActionLoading(false);
+    }
   };
 
   const retrySchedules = () => {
@@ -229,12 +410,6 @@ export default function App() {
   };
 
   // Custom Function Return Color (Sesuai Kriteria Modul)
-  const getPriorityColor = (priority: string): string => {
-    if (priority === 'High') return '#ef4444'; // Merah
-    if (priority === 'Medium') return '#f59e0b'; // Kuning
-    return '#10b981'; // Hijau
-  };
-
   /* ── CRUD helpers ────────────────────────────────── */
   const selectCalendarDate = (date: Date) => {
     setSelectedDate(dateToKey(date));
@@ -319,7 +494,7 @@ export default function App() {
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
         allowsEditing: true,
-        quality: 1,
+        quality: 0.85,
       });
       if (result.canceled) return;
       const imageUri = result.assets[0]?.uri;
@@ -357,6 +532,7 @@ export default function App() {
       teacher,
       room,
       sks: parseInt(sks, 10) || 0,
+      role,
     };
 
     setScheduleSaveInProgress(true);
@@ -398,36 +574,94 @@ export default function App() {
     setTaskModalVisible(true);
   };
 
-  const saveTask = () => {
+  const saveTask = async () => {
     const dueDate = keyToDate(taskDate);
     if (!taskTitle.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(taskDate) || dateToKey(dueDate) !== taskDate) {
       showToast('Data belum lengkap', 'Isi judul tugas dan tanggal tenggat dengan format YYYY-MM-DD.');
       return;
     }
     dueDate.setHours(23, 59, 0, 0);
-    const item: TaskItem = { id: editId || Date.now().toString(), title: taskTitle.trim(), deadline: dueDate.toISOString(), priority: role === 'Mahasiswa' ? taskPriority : 'Medium', category: role === 'Mahasiswa' ? taskCategory : 'Individu', completed: false };
-    let list = [...tasks];
-    if (editId) { const idx = list.findIndex(t => t.id === editId); if (idx > -1) { item.completed = list[idx].completed; list[idx] = item; } }
-    else list.push(item);
-    setTasks(list);
-    setTaskModalVisible(false);
-    setSelectedDate(taskDate);
-    const taskDateValue = keyToDate(taskDate);
-    setVisibleMonth(new Date(taskDateValue.getFullYear(), taskDateValue.getMonth(), 1));
+    setTaskSaveLoading(true);
+    try {
+      const taskPayload = { title: taskTitle.trim(), deadline: dueDate.toISOString(), priority: role === 'Mahasiswa' ? taskPriority : 'Medium', category: role === 'Mahasiswa' ? taskCategory : 'Individu' };
+      if (editId) await updateTask(editId, taskPayload); else await createTask(taskPayload);
+      setTaskModalVisible(false); setSelectedDate(taskDate);
+      const taskDateValue = keyToDate(taskDate);
+      setVisibleMonth(new Date(taskDateValue.getFullYear(), taskDateValue.getMonth(), 1));
+      setTaskReloadKey((key) => key + 1);
+      showAsyncAlert(editId ? 'Tugas diperbarui' : 'Tugas ditambahkan', 'Data tugas berhasil disimpan dan dimuat ulang dari server.');
+    } catch (error) { showAsyncAlert('Gagal menyimpan tugas', getApiErrorMessage(error, 'tugas')); }
+    finally { setTaskSaveLoading(false); }
   };
 
-  const toggleTask = (id: string) => setTasks(tasks.map(t => t.id === id ? { ...t, completed: !t.completed } : t));
-  const deleteTask = (id: string) => setTasks(tasks.filter(t => t.id !== id));
+  const toggleTask = useCallback(async (id: string) => {
+    const task = tasks.find((item) => item.id === id); if (!task) return;
+    try { await updateTaskStatus(id, !task.completed); setTaskReloadKey((key) => key + 1); }
+    catch (error) { showAsyncAlert('Gagal memperbarui tugas', getApiErrorMessage(error, 'tugas')); }
+  }, [tasks, showAsyncAlert]);
+  const deleteTask = useCallback(async (id: string) => {
+    try { await removeTask(id); setTasks((items) => items.filter((item) => item.id !== id)); }
+    catch (error) { showAsyncAlert('Gagal menghapus tugas', getApiErrorMessage(error, 'tugas')); }
+  }, [setTasks, showAsyncAlert]);
+  const openTaskDetails = useCallback((item: TaskItem) => {
+    router.push({
+      pathname: '/detail',
+      params: { type: 'task', id: item.id, title: item.title, deadline: item.deadline, priority: item.priority, category: item.category },
+    });
+  }, []);
+  const editTask = useCallback((item: TaskItem) => {
+    setEditId(item.id);
+    setTaskTitle(item.title);
+    setTaskDate(dateToKey(new Date(item.deadline)));
+    setTaskPriority(item.priority);
+    setTaskCategory(item.category);
+    setTaskModalVisible(true);
+  }, []);
+  const renderTaskItem = useCallback(({ item }: { item: TaskItem }) => (
+    <TaskRow
+      item={item}
+      role={role}
+      onOpen={openTaskDetails}
+      onEdit={editTask}
+      onToggle={toggleTask}
+      onDelete={deleteTask}
+    />
+  ), [role, openTaskDetails, editTask, toggleTask, deleteTask]);
+  const taskKeyExtractor = useCallback((item: TaskItem) => item.id, []);
+  const loadLocationAndWeather = async () => {
+    weatherRequestRef.current?.abort();
+    const controller = new AbortController();
+    weatherRequestRef.current = controller;
+    setLocationWeatherLoading(true);
+    setLocationWeatherError(null);
+    try {
+      const geolocation = typeof navigator !== 'undefined' ? navigator.geolocation : undefined;
+      if (!geolocation) throw new Error('GPS tidak tersedia pada perangkat ini.');
+      const position = await new Promise<{ coords: { latitude: number; longitude: number; accuracy: number } }>((resolve, reject) => {
+        geolocation.getCurrentPosition(resolve, (error) => {
+          const message = error.code === 1 ? 'Izin lokasi ditolak. Izinkan akses lokasi di browser/perangkat.' : error.code === 3 ? 'GPS terlalu lama merespons. Aktifkan lokasi lalu coba lagi.' : 'Lokasi tidak tersedia. Periksa GPS dan koneksi perangkat.';
+          reject(new Error(message));
+        }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 });
+      });
+      if (controller.signal.aborted) return;
+      setDeviceLocation(position);
+      const weather = await getCurrentWeather(position.coords.latitude, position.coords.longitude, controller.signal);
+      if (controller.signal.aborted) return;
+      setCurrentWeather(weather);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setLocationWeatherError(error instanceof Error ? error.message : getApiErrorMessage(error, 'lokasi dan cuaca'));
+    } finally {
+      if (weatherRequestRef.current === controller) {
+        weatherRequestRef.current = null;
+        setLocationWeatherLoading(false);
+      }
+    }
+  };
   const savePiket = () => { setPiket({ ...piket, [selectedDay]: piketInput }); setPiketModalVisible(false); };
 
   /* ── VIEWS ───────────────────────────────────────── */
   const renderTodayView = () => {
-    const todaySchedules = schedules
-      .filter((item) => item.day === todayDay)
-      .sort((first, second) => first.timeStart.localeCompare(second.timeStart));
-    const urgentTasks = tasks.filter(isUrgentTask)
-      .sort((first, second) => first.deadline.localeCompare(second.deadline))
-      .slice(0, 3);
     return (
       <ScrollView style={s.content} contentContainerStyle={{ paddingBottom: 100 }}>
         {/* Date banner */}
@@ -439,10 +673,35 @@ export default function App() {
           <Ionicons name="calendar" size={24} color={ACCENT} />
         </View>
 
+        <View style={[s.section, { backgroundColor: '#fff', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: '#e5e7eb' }]}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+            <Ionicons name="partly-sunny-outline" size={22} color={ACCENT} />
+            <Text style={s.sectionTitle}>LOKASI & CUACA SAAT INI</Text>
+          </View>
+          <Text style={s.cardSub}>Gunakan GPS untuk melihat kondisi cuaca di sekitar Anda.</Text>
+          {deviceLocation && <View style={{ marginTop: 12, gap: 4 }}>
+            <Text style={s.cardMeta}>Latitude {deviceLocation.coords.latitude.toFixed(5)} · Longitude {deviceLocation.coords.longitude.toFixed(5)}</Text>
+            <Text style={s.cardMeta}>Akurasi GPS ±{Math.round(deviceLocation.coords.accuracy ?? 0)} m</Text>
+          </View>}
+          {currentWeather && <View style={{ marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: '#eff6ff', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <View style={{ flex: 1 }}>
+              <Text style={s.cardTitle}>{currentWeather.description}</Text>
+              <Text style={s.cardSub}>Terasa {Math.round(currentWeather.apparentTemperature)}°C · Kelembapan {currentWeather.humidity}%</Text>
+              <Text style={s.cardSub}>Angin {currentWeather.windSpeed} km/jam</Text>
+            </View>
+            <Text style={{ color: ACCENT, fontSize: 28, fontWeight: '800' }}>{Math.round(currentWeather.temperature)}°</Text>
+          </View>}
+          {!!locationWeatherError && <Text style={{ marginTop: 10, color: '#b91c1c', fontSize: 12 }}>{locationWeatherError}</Text>}
+          <TouchableOpacity disabled={locationWeatherLoading} onPress={() => void loadLocationAndWeather()} style={[s.retryBtn, { marginTop: 12, alignSelf: 'flex-start' }, locationWeatherLoading && s.buttonDisabled]}>
+            {locationWeatherLoading ? <ActivityIndicator color="#fff" /> : <Text style={s.retryBtnText}>{deviceLocation ? 'Perbarui lokasi & cuaca' : 'Ambil lokasi & cuaca'}</Text>}
+          </TouchableOpacity>
+          <Text style={[s.cardSub, { marginTop: 8 }]}>Cuaca berdasarkan koordinat GPS · Open-Meteo</Text>
+        </View>
+
         {/* Primitive Map Loop (Sesuai Kriteria Modul) */}
         <View style={s.section}>
           <View style={s.sectionHeader}>
-            <Text style={s.sectionTitle}>JADWAL KELAS</Text>
+            <Text style={s.sectionTitle}>{role === 'Mahasiswa' ? 'JADWAL KULIAH' : 'JADWAL PELAJARAN'}</Text>
             <View style={s.badge}><Text style={s.badgeText}>{todaySchedules.length} Kelas</Text></View>
           </View>
           
@@ -462,12 +721,12 @@ export default function App() {
               <Text style={[s.emptyText, { marginTop: 8 }]}>Tidak ada jadwal hari ini.</Text>
             </View>
           ) : todaySchedules.map((item) => (
-            // router.replace() — kartu jadwal di "Hari Ini" menggunakan replace
-            // agar tidak menumpuk history saat berpindah antar detail jadwal
+            // Pertahankan halaman dan peran aktif di navigation stack agar tombol
+            // Kembali dari detail kembali ke halaman Mahasiswa/Pelajar yang sama.
             <TouchableOpacity
               key={item.id}
               style={s.scheduleCard}
-              onPress={() => router.replace({
+              onPress={() => router.push({
                 pathname: '/detail',
                 params: {
                   type: 'schedule',
@@ -477,8 +736,9 @@ export default function App() {
                   timeEnd: item.timeEnd,
                   teacher: item.teacher,
                   room: item.room,
-                  sks: String(item.sks),
+                  sks: role === 'Mahasiswa' ? String(item.sks) : '',
                   day: todayDay,
+                  role,
                 },
               })}
             >
@@ -637,7 +897,7 @@ export default function App() {
         ) : selectedDateSchedules.map((item) => (
           <TouchableOpacity key={item.id} style={calendarStyles.agendaEvent} onPress={() => router.push({
             pathname: '/detail',
-            params: { type: 'schedule', id: item.id, title: item.subject, timeStart: item.timeStart, timeEnd: item.timeEnd, teacher: item.teacher, room: item.room, sks: String(item.sks), day: item.day },
+            params: { type: 'schedule', id: item.id, title: item.subject, timeStart: item.timeStart, timeEnd: item.timeEnd, teacher: item.teacher, room: item.room, sks: role === 'Mahasiswa' ? String(item.sks) : '', day: item.day, role },
           })}>
             <View style={calendarStyles.eventTime}>
               <Text style={calendarStyles.eventTimeStart}>{item.timeStart}</Text>
@@ -700,10 +960,6 @@ export default function App() {
   );
 
   const renderTugasView = () => {
-    let filtered = tasks;
-    if (taskFilter === 'pending') filtered = tasks.filter(t => !t.completed);
-    if (taskFilter === 'completed') filtered = tasks.filter(t => t.completed);
-
     return (
       <View style={{ flex: 1 }}>
         <View style={[s.sectionHeader, { paddingHorizontal: 20, paddingTop: 16, paddingBottom: 8 }]}>
@@ -723,58 +979,22 @@ export default function App() {
           ))}
         </View>
 
+        {tasksLoading && <View style={{ padding: 24, alignItems: 'center' }}><ActivityIndicator size="large" color={ACCENT} /><Text style={{ marginTop: 8, color: '#64748b' }}>Memuat tugas dari server...</Text></View>}
+        {!!tasksError && <View style={{ marginHorizontal: 20, padding: 16, borderRadius: 14, backgroundColor: '#fef2f2', alignItems: 'center' }}><Text style={{ color: '#b91c1c', textAlign: 'center' }}>{tasksError}</Text><TouchableOpacity onPress={() => { setTasksError(null); setTaskReloadKey((key) => key + 1); }} style={[s.retryBtn, { marginTop: 12 }]}><Text style={s.retryBtnText}>Coba lagi</Text></TouchableOpacity></View>}
+
         {/* FlatList (Sesuai Kriteria Modul) */}
         <FlatList
-          data={filtered}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={{ padding: 20, paddingBottom: 100 }}
-          renderItem={({ item }) => (
-            // router.push() — navigasi ke detail tugas saat kartu ditekan
-            <TouchableOpacity
-              style={[s.taskCard, item.completed && { opacity: 0.5 }]}
-              onPress={() => router.push({
-                pathname: '/detail',
-                params: {
-                  type: 'task',
-                  id: item.id,
-                  title: item.title,
-                  deadline: item.deadline,
-                  priority: item.priority,
-                  category: item.category,
-                },
-              })}
-            >
-              <View style={{ flex: 1, marginRight: 8 }}>
-                <Text style={[s.cardTitle, item.completed && { textDecorationLine: 'line-through', color: '#9ca3af' }]}>{item.title}</Text>
-                <Text style={[s.cardSub, { marginTop: 4 }]}>Tenggat: {new Date(item.deadline).toLocaleDateString('id-ID')}</Text>
-                
-                {role === 'Mahasiswa' && (
-                  <View style={s.tagRow}>
-                    {/* Inline Styling Dinamis (Sesuai Kriteria Modul) */}
-                    <Text style={[s.tag, { backgroundColor: getPriorityColor(item.priority) + '20', color: getPriorityColor(item.priority) }]}>
-                      {item.priority}
-                    </Text>
-                    <Text style={[s.tag, { marginLeft: 6 }]}>{item.category}</Text>
-                  </View>
-                )}
-              </View>
-              <View style={{ alignItems: 'flex-end', gap: 12 }}>
-                <TouchableOpacity onPress={(e) => { e.stopPropagation?.(); toggleTask(item.id); }}>
-                  <Ionicons name={item.completed ? "close-circle" : "checkmark-circle"} size={22} color={item.completed ? '#6b7280' : '#16a34a'} />
-                </TouchableOpacity>
-                <TouchableOpacity onPress={(e) => { e.stopPropagation?.(); deleteTask(item.id); }}>
-                  <Ionicons name="trash-outline" size={20} color="#ef4444" />
-                </TouchableOpacity>
-              </View>
-            </TouchableOpacity>
-          )}
-
-          ListEmptyComponent={
-             <View style={s.emptyCard}>
-                <Ionicons name="document-text-outline" size={32} color="#9ca3af" />
-                <Text style={[s.emptyText, { marginTop: 8 }]}>Tidak ada tugas dalam kategori ini.</Text>
-             </View>
-          }
+          key={role}
+          data={filteredTasks}
+          keyExtractor={taskKeyExtractor}
+          contentContainerStyle={taskListContentStyle}
+          renderItem={renderTaskItem}
+          initialNumToRender={8}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS === 'android'}
+          keyboardShouldPersistTaps="handled"
+          ListEmptyComponent={tasksLoading || tasksError ? undefined : emptyTasksComponent}
         />
       </View>
     );
@@ -784,7 +1004,7 @@ export default function App() {
     <ScrollView style={s.content} contentContainerStyle={{ paddingBottom: 100 }}>
       <View style={s.infoBox}>
         <Ionicons name="information-circle" size={20} color={ACCENT} />
-        <Text style={s.infoText}>Pengingat hanya berfungsi saat aplikasi terbuka.</Text>
+        <Text style={s.infoText}>Preferensi tersimpan otomatis. Pengingat lokal tetap berjalan saat aplikasi di latar belakang. Status aplikasi: {appState === 'active' ? 'aktif' : 'latar belakang'}.</Text>
       </View>
 
       <View style={s.reminderCard}>
@@ -792,7 +1012,7 @@ export default function App() {
           <Text style={s.reminderTitle}>Pengingat Kelas</Text>
           <Text style={s.reminderSub}>Notif 15 menit sebelum kelas dimulai</Text>
         </View>
-        <Switch value={settings.classReminder} onValueChange={v => setSettings({ ...settings, classReminder: v })} trackColor={{ false: '#d1d5db', true: ACCENT }} />
+        <Switch value={settings.classReminder} onValueChange={v => updateSettings({ classReminder: v })} trackColor={{ false: '#d1d5db', true: ACCENT }} />
       </View>
 
       <View style={s.reminderCard}>
@@ -800,12 +1020,31 @@ export default function App() {
           <Text style={s.reminderTitle}>Pengingat Malam</Text>
           <Text style={s.reminderSub}>Evaluasi tugas & jadwal esok</Text>
         </View>
-        <Switch value={settings.nightReminder} onValueChange={v => setSettings({ ...settings, nightReminder: v })} trackColor={{ false: '#d1d5db', true: ACCENT }} />
+        <Switch value={settings.nightReminder} onValueChange={v => updateSettings({ nightReminder: v })} trackColor={{ false: '#d1d5db', true: ACCENT }} />
       </View>
 
-      <TouchableOpacity onPress={() => showToast('Notifikasi Aktif', 'Pengingat telah dinyalakan.')} style={s.testBtn}>
+      <View style={s.reminderCard}>
+        <View style={{ flex: 1 }}>
+          <Text style={s.reminderTitle}>Waktu Pengingat Malam</Text>
+          <Text style={s.reminderSub}>Gunakan format 24 jam, contoh 20:00</Text>
+        </View>
+        <TextInput
+          value={settings.nightReminderTime}
+          onChangeText={(value) => updateSettings({ nightReminderTime: value.replace(/[^0-9:]/g, '').slice(0, 5) })}
+          onBlur={() => {
+            if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(settings.nightReminderTime)) updateSettings({ nightReminderTime: '20:00' });
+          }}
+          keyboardType="numbers-and-punctuation"
+          placeholder="20:00"
+          maxLength={5}
+          accessibilityLabel="Waktu pengingat malam"
+          style={{ minWidth: 78, borderWidth: 1, borderColor: '#d1d5db', borderRadius: 10, paddingVertical: 8, paddingHorizontal: 10, color: '#111827', textAlign: 'center', fontWeight: '700' }}
+        />
+      </View>
+
+      <TouchableOpacity disabled={notificationActionLoading} onPress={() => void handleNotificationSetup()} style={[s.testBtn, notificationActionLoading && { opacity: 0.6 }]}>
         <Ionicons name="notifications" size={16} color="#fff" />
-        <Text style={s.testBtnText}>Coba Notifikasi</Text>
+        <Text style={s.testBtnText}>{notificationActionLoading ? 'Mengaktifkan…' : 'Aktifkan & Coba Notifikasi'}</Text>
       </TouchableOpacity>
     </ScrollView>
   );
@@ -1023,7 +1262,7 @@ export default function App() {
             )}
             <View style={[s.row, { marginTop: 16 }]}>
               <TouchableOpacity onPress={() => setTaskModalVisible(false)} style={s.cancelBtn}><Text style={s.cancelBtnText}>Batal</Text></TouchableOpacity>
-              <TouchableOpacity onPress={saveTask} style={s.saveBtn}><Text style={s.saveBtnText}>Simpan</Text></TouchableOpacity>
+              <TouchableOpacity disabled={taskSaveLoading} onPress={saveTask} style={[s.saveBtn, taskSaveLoading && s.buttonDisabled]}>{taskSaveLoading ? <ActivityIndicator color="#fff" /> : <Text style={s.saveBtnText}>Simpan</Text>}</TouchableOpacity>
             </View>
           </View>
         </View>

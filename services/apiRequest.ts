@@ -1,4 +1,4 @@
-export type ApiErrorKind = 'offline' | 'network' | 'timeout' | 'http' | 'invalid-response';
+export type ApiErrorKind = 'offline' | 'network' | 'timeout' | 'cancelled' | 'http' | 'invalid-response';
 
 export class ApiError extends Error {
   readonly kind: ApiErrorKind;
@@ -20,11 +20,20 @@ function browserIsOffline(): boolean {
 
 export async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Response> {
   const controller = new AbortController();
+  const callerSignal = init.signal;
+  const abortFromCaller = () => controller.abort();
+  if (callerSignal?.aborted) {
+    throw new ApiError('cancelled', 'Permintaan dibatalkan karena layar sudah tidak aktif.');
+  }
+  callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
     return await fetch(url, { ...init, signal: controller.signal });
   } catch {
+    if (callerSignal?.aborted) {
+      throw new ApiError('cancelled', 'Permintaan dibatalkan karena layar sudah tidak aktif.');
+    }
     if (controller.signal.aborted) {
       throw new ApiError('timeout', `Server terlalu lama merespons (batas ${REQUEST_TIMEOUT_MS / 1000} detik).`);
     }
@@ -34,6 +43,7 @@ export async function fetchWithTimeout(url: string, init: RequestInit = {}): Pro
     throw new ApiError('network', 'Tidak dapat terhubung ke server. Periksa internet, alamat API, dan status server.');
   } finally {
     clearTimeout(timeoutId);
+    callerSignal?.removeEventListener('abort', abortFromCaller);
   }
 }
 

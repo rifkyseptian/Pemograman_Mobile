@@ -3,6 +3,7 @@ export type DayType = typeof daysList[number];
 
 export interface ScheduleItem {
   id: string;
+  role?: UserRole;
   subject: string;
   day: DayType;
   timeStart: string;
