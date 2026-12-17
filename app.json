@@ -8,9 +8,13 @@
     "userInterfaceStyle": "light",
     "scheme": "projek-materi",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.rifkyseptian.agendabelajar",
+      "buildNumber": "1"
     },
     "android": {
+      "package": "com.rifkyseptian.agendabelajar",
+      "versionCode": 1,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",

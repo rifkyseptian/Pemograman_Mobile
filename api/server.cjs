@@ -6,7 +6,18 @@ const { readFile, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 
 const app = express();
-app.use(cors());
+const allowedWebOrigins = (process.env.API_CORS_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean);
+app.use(cors({
+  origin(origin, callback) {
+    // Native app requests normally have no Origin header. In production, web
+    // origins must be explicitly allowlisted with API_CORS_ORIGINS.
+    if (!origin || process.env.NODE_ENV !== 'production' || allowedWebOrigins.includes(origin)) {
+      callback(null, true);
+      return;
+    }
+    callback(new Error('Origin tidak diizinkan oleh konfigurasi API.'));
+  },
+}));
 app.use(express.json());
 
 const PORT = Number(process.env.API_PORT || 3001);
@@ -41,14 +52,20 @@ const DEMO_USERS = [
   { id: 'acc_pelajar_1', name: 'Budi Santoso', identifier: 'siswa@sekolah.id', role: 'Pelajar', ...makePasswordHash('password123') },
   { id: 'acc_mahasiswa_1', name: 'Ahmad Fikri', identifier: 'mahasiswa@kampus.ac.id', role: 'Mahasiswa', ...makePasswordHash('password123') },
 ];
+const DEMO_USER_IDS = new Set(DEMO_USERS.map((user) => user.id));
 
 async function readUsers() {
   try {
-    return JSON.parse(await readFile(USERS_FILE, 'utf8'));
+    const users = JSON.parse(await readFile(USERS_FILE, 'utf8'));
+    if (process.env.NODE_ENV !== 'production') return users;
+    const productionUsers = users.filter((user) => !DEMO_USER_IDS.has(user.id));
+    if (productionUsers.length !== users.length) await writeUsers(productionUsers);
+    return productionUsers;
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    await writeUsers(DEMO_USERS);
-    return DEMO_USERS;
+    const initialUsers = process.env.NODE_ENV === 'production' ? [] : DEMO_USERS;
+    await writeUsers(initialUsers);
+    return initialUsers;
   }
 }
 
